@@ -1,0 +1,100 @@
+name: Re-sign latest Windows installer
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Every day at 10:00 America/Toronto (14:00 UTC)
+    - cron: "0 14 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: resign-latest-windows
+  cancel-in-progress: false
+
+jobs:
+  resign:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+
+    steps:
+      - name: Verify GitHub CLI is available
+        shell: bash
+        run: gh --version
+
+      - name: Determine latest release + asset name
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="$(gh release view --repo "$REPO" --json tagName --jq .tagName)"
+          version="${tag#v}"
+          asset_name="Dialogix-Setup-${version}.exe"
+
+          echo "Latest tag: $tag"
+          echo "Derived version: $version"
+          echo "Expected asset: $asset_name"
+
+          # Verify asset exists on the release
+          has_asset="$(gh release view "$tag" --repo "$REPO" --json assets --jq \
+            "[.assets[].name == \"$asset_name\"] | any")"
+          if [[ "$has_asset" != "true" ]]; then
+            echo "Asset $asset_name not found on release $tag" >&2
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "asset_name=$asset_name" >> "$GITHUB_OUTPUT"
+
+      - name: Download installer asset
+        shell: bash
+        run: |
+          mkdir -p work
+          gh release download "${{ steps.meta.outputs.tag }}" \
+            --repo "$REPO" \
+            -p "${{ steps.meta.outputs.asset_name }}" \
+            -D work
+          ls -la work
+
+      - name: Azure Trusted Signing (re-sign EXE)
+        uses: azure/trusted-signing-action@v0.3.16
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ENDPOINT }}
+          code-signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+
+          files-folder: work
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify signature (Windows)
+        shell: pwsh
+        run: |
+          $file = "work/${{ steps.meta.outputs.asset_name }}"
+          $sig = Get-AuthenticodeSignature -FilePath $file
+          $sig | Format-List
+          if ($sig.Status -ne 'Valid') {
+            Write-Error "Signature status is $($sig.Status). Aborting."
+          }
+
+      - name: Replace asset on release (clobber)
+        shell: bash
+        run: |
+          gh release upload "${{ steps.meta.outputs.tag }}" \
+            "work/${{ steps.meta.outputs.asset_name }}" \
+            --repo "$REPO" \
+            --clobber
+
+      - name: Ensure release is published (not draft)
+        shell: bash
+        run: gh release edit "${{ steps.meta.outputs.tag }}" --repo "$REPO" --draft=false
